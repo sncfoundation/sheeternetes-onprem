@@ -7,7 +7,18 @@ on:
     types: [submitted, dismissed]
 permissions: {}
 jobs:
+  # The tests run on the head and, for changed test files, on the base too, so
+  # the verdict can tell whether a new test reproduces the bug it is about.
+  pytest:
+    permissions: {contents: read}
+    uses: tym83/agent-proof/.github/workflows/pytest.yml@534ca3b9cdf8473644973b30525b0c13f923d7f9 # v0.6.0
+    with:
+      install-command: python -m pip install openpyxl pytest
   verdict:
     name: agent-proof
+    needs: [pytest]
+    if: ${{ always() }}   # a skipped required check counts as passed
     permissions: {contents: read, pull-requests: read, actions: read}
-    uses: tym83/agent-proof/.github/workflows/acceptance.yml@5583b0ebf2e1b241ada54df3623ebbbe07bc5b05 # v0.3.0
+    uses: tym83/agent-proof/.github/workflows/acceptance.yml@534ca3b9cdf8473644973b30525b0c13f923d7f9 # v0.6.0
+    with:
+      pytest-tests: agent-proof-pytest
