@@ -10,6 +10,8 @@ loads and saves that Workbook against different stores, picked by the WORKBOOK v
   csvdir:/path/ , /path/  a directory of CSV files   (one per tab — sync it with
                           Syncthing / Nextcloud / Dropbox for a serverless mesh)
   cryptpad:<instance-url> CryptPad blob (experimental, self-hosted & end-to-end)
+  uno:/path/cluster.ods   the same .ods, OPEN in a running LibreOffice Calc: cells are read
+                          and written in the live document over UNO (see unostore.py)
 
 Every backend round-trips the same `openpyxl.Workbook`, so the apiserver's logic is
 unchanged — only the substrate differs. That's the point: the Sheet stays the source of
@@ -18,7 +20,12 @@ truth, but it doesn't have to be Google's.
 import csv, io, os, tempfile
 import openpyxl
 
+class Unavailable(RuntimeError):
+    """The backing store cannot be reached right now (e.g. LibreOffice is still starting)."""
+
 def _kind(path):
+    if path.startswith("uno:"):
+        return "uno"
     if path.startswith("csvdir:") or path.endswith("/") or os.path.isdir(path):
         return "csvdir"
     if path.startswith("cryptpad:"):
@@ -65,7 +72,11 @@ def _load_ods(path):
             for tc in tr.getElementsByType(TableCell):
                 rep = int(tc.getAttribute("numbercolumnsrepeated") or 1)
                 text = "".join(str(p) for p in tc.getElementsByType(P))
-                row.extend([text] * rep)
+                val = text
+                if tc.getAttribute("valuetype") == "float" and tc.getAttribute("value") not in (None, ""):
+                    num = float(tc.getAttribute("value"))
+                    val = int(num) if num.is_integer() else num
+                row.extend([val] * rep)
             while row and row[-1] == "":
                 row.pop()
             ws.append(row)
@@ -82,7 +93,12 @@ def _save_ods(wb, path):
         for row in ws.iter_rows(values_only=True):
             tr = TableRow()
             for val in row:
-                tc = TableCell(valuetype="string")
+                # Numbers stay numbers, so Calc shows replicas as a number a person can
+                # change, not as text; booleans and everything else are text.
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    tc = TableCell(valuetype="float", value=val)
+                else:
+                    tc = TableCell(valuetype="string")
                 tc.addElement(P(text="" if val is None else str(val)))
                 tr.addElement(tc)
             table.addElement(tr)
@@ -145,8 +161,19 @@ def _save_cryptpad(wb, path):
     finally:
         os.unlink(tmp)
 
-_LOAD = {"xlsx": _load_xlsx, "ods": _load_ods, "csvdir": _load_csvdir, "cryptpad": _load_cryptpad}
-_SAVE = {"xlsx": _save_xlsx, "ods": _save_ods, "csvdir": _save_csvdir, "cryptpad": _save_cryptpad}
+# ------------------------------------------------------------------ uno (a document open in Calc)
+def _load_uno(path):
+    import unostore
+    return unostore.load(path)
+
+def _save_uno(wb, path):
+    import unostore
+    unostore.save(wb, path)
+
+_LOAD = {"xlsx": _load_xlsx, "ods": _load_ods, "csvdir": _load_csvdir, "cryptpad": _load_cryptpad,
+         "uno": _load_uno}
+_SAVE = {"xlsx": _save_xlsx, "ods": _save_ods, "csvdir": _save_csvdir, "cryptpad": _save_cryptpad,
+         "uno": _save_uno}
 
 def load(path):
     """Return an openpyxl Workbook from the backing store, or None if it doesn't exist yet."""
