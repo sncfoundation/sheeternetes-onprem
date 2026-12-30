@@ -29,7 +29,7 @@ adapter (`UnoDocument`), so tests can run the same code on an in-memory document
 import os, threading, time
 
 UNO_CONNECT = os.environ.get("UNO_CONNECT", "socket,host=127.0.0.1,port=2002;urp;")
-UNO_WAIT = float(os.environ.get("UNO_WAIT", "60"))            # seconds to wait for LibreOffice
+UNO_WAIT = float(os.environ.get("UNO_WAIT", "2"))   # seconds one request waits for LibreOffice
 UNO_SAVE_INTERVAL = float(os.environ.get("UNO_SAVE_INTERVAL", "15"))
 
 
