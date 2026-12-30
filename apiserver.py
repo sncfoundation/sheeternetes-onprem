@@ -5,7 +5,7 @@ spreadsheet (Excel .xlsx). Same verb contract as the Google Apps Script apiserve
 so kubelet.sh / skctl point at it unchanged. Air-gap-friendly: no internet required.
 
   WORKBOOK=cluster.xlsx TOKEN=secret python3 apiserver.py            # serve on :8787
-  GET  /?token=..&kind=pods|nodes|deployments|events|images|layers|secrets|gateways|routes
+  GET  /?token=..&kind=pods|nodes|deployments|events|images|layers|secrets|gateways|routes|logs
   POST /  {"token":..,"action":"apply|scale|delete|cordon|uncordon|drain|migrate|label|taint", ...}
   POST /  {"token":..,"node":..,"ip":..,"cpu_total":..,"mem_total":..,"pods":[...]}  # kubelet heartbeat
 
@@ -58,7 +58,11 @@ TABS = {
     # address/status columns are written back by the control plane.
     "Gateways": ["name", "listen", "replicas", "node_selector", "image", "address", "status"],
     "Routes": ["name", "gateway", "host", "path", "service", "port", "rewrite", "status"],
+    # The tail of each pod's log, as its kubelet ships it with the heartbeat (`logs`):
+    # what `kubectl logs` reads through the facade, as from the Logs tab of Code.gs.
+    "Logs": ["name", "node", "updated_at", "tail"],
 }
+LOG_TAIL = int(os.environ.get("LOG_TAIL", "4096"))   # bytes of log kept per pod
 
 # ---------------------------------------------------------------- workbook I/O
 
@@ -107,7 +111,7 @@ def _dicts(ws):
 
 KIND2TAB = {"pods": "Pods", "nodes": "Nodes", "deployments": "Deployments", "events": "Events",
             "images": "Images", "layers": "Layers", "secrets": "Secrets",
-            "gateways": "Gateways", "routes": "Routes"}
+            "gateways": "Gateways", "routes": "Routes", "logs": "Logs"}
 
 def read_tab(kind):
     tab = KIND2TAB.get(kind)
@@ -519,6 +523,18 @@ def pod_rows(desired, existing, reported, node_ips, reporter=None):
                      "container_id": cid, "ports": d.get("ports", ""), "endpoints": endpoints})
     return rows
 
+def log_rows(existing, desired, reported, node, now):
+    """Pure: the Logs tab after a heartbeat. A pod this node reports with a `logs` field
+    gets its tail replaced; a pod that no longer exists loses its row; the rest stay."""
+    rows = {r["name"]: r for r in existing if r.get("name") in desired}
+    for name, p in reported.items():
+        if name in desired and p.get("logs") is not None:
+            tail = str(p.get("logs"))[-LOG_TAIL:]
+            old = rows.get(name) or {}
+            rows[name] = {"name": name, "node": node, "tail": tail,
+                          "updated_at": old.get("updated_at") if old.get("tail") == tail else now}
+    return [rows[n] for n in desired if n in rows]
+
 def node_orders(desired, reported, node, gateway_configs=None):
     """Pure: a kubelet's marching orders — run what's assigned here, stop the rest.
     A gateway pod also carries its rendered config (+hash) for the kubelet to hot-load."""
@@ -609,6 +625,7 @@ def heartbeat(node, ip, cpu_total, mem_total, reported):
     # 2) schedule over the current fleet, 3) persist Pods + node status/allocation.
     rep = {p.get("name"): p for p in (reported or [])}
     desired, configs = _reconcile(wb, now, rep, reporter=node)
+    _write_rows(wb["Logs"], "Logs", log_rows(_dicts(wb["Logs"]), desired, rep, node, now))
     _save(wb)
 
     # 4) this node's marching orders (gateway pods get their rendered config).
@@ -626,11 +643,19 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
-        with WB_LOCK: self._get()
+        with WB_LOCK: self._guard(self._get)
     def do_POST(self):
-        with WB_LOCK: self._post()
+        with WB_LOCK: self._guard(self._post)
+    def _guard(self, handler):
+        """A store that cannot be reached (LibreOffice still starting, or restarting) is a
+        503 the caller retries, not a dropped connection."""
+        try: handler()
+        except storage.Unavailable as e: self._json({"error": f"unavailable: {e}"}, 503)
     def _get(self):
-        q = parse_qs(urlparse(self.path).query)
+        u = urlparse(self.path)
+        if u.path == "/healthz":   # no token: says only whether the workbook can be read
+            _wb(); return self._json({"ok": True})
+        q = parse_qs(u.query)
         if q.get("token", [""])[0] != TOKEN: return self._json({"error": "unauthorized"}, 401)
         items = read_tab(q.get("kind", ["pods"])[0])
         if items is None: return self._json({"error": "unknown kind"}, 400)
@@ -668,7 +693,10 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
 if __name__ == "__main__":
-    _wb()
+    while True:   # uno: LibreOffice may still be starting; every other backend passes at once
+        try: _wb(); break
+        except storage.Unavailable as e:
+            print(f"[apiserver] waiting for the workbook: {e}", flush=True); time.sleep(2)
     print(f"[apiserver] serving {WORKBOOK} on http://0.0.0.0:{PORT} (kinds: {', '.join(TABS)})"
           + (" · HMAC signing REQUIRED on POST" if SIGNING_KEY else ""))
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

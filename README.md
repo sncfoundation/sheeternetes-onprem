@@ -49,6 +49,7 @@ Vendor neutrality is, after all, the whole point of a foundation.
 | `cluster.ods` | **LibreOffice / OpenDocument** | `pip install odfpy` |
 | `csvdir:/path` or `/path/` | **A directory of CSVs** — one file per tab | stdlib only |
 | `cryptpad:<blob-url>` | **CryptPad** blob (self-hosted, end-to-end) — experimental | `requests` |
+| `uno:/path/cluster.ods` | **The same `.ods`, open in a running LibreOffice Calc** | LibreOffice with `python3-uno` |
 
 ```bash
 WORKBOOK=cluster.ods       TOKEN=secret python3 apiserver.py    # a LibreOffice Calc file
@@ -59,6 +60,34 @@ The CSV-directory backend is the serverless answer to "get me off Google": point
 folder and let **Syncthing / Nextcloud / Dropbox** replicate it — the sheet stays the source of
 truth, with no server and no cloud vendor. (CryptPad has no server-side per-cell API, so that
 backend stores the whole workbook as one encrypted `.ods` blob; it's marked experimental.)
+
+### A workbook that a person has open in Calc (`uno:`)
+
+The `.ods` backend reads and rewrites the whole file, which is right while nobody has the
+file open. A person with the file open in LibreOffice Calc is a second writer: Calc keeps
+its own copy in memory, does not see what the apiserver wrote to disk, and its next save
+puts that stale copy back over the cluster's changes.
+
+The `uno:` backend leaves one writer. LibreOffice opens the workbook and listens for UNO on
+the loopback interface; the apiserver reads and writes the cells of that open document,
+never the file:
+
+```bash
+soffice --calc --norestore "--accept=socket,host=127.0.0.1,port=2002;urp;" cluster.ods &
+WORKBOOK=uno:cluster.ods TOKEN=secret python3 apiserver.py
+```
+
+Every request reads the live cells, so a replicas cell typed in Calc reaches the scheduler
+on the next heartbeat, saved or not. The apiserver writes back only the cells it changed
+itself since it read them, so it never overwrites a cell the person edited in the meantime,
+and its writes are not undo steps: Ctrl+Z in Calc takes back what the person typed. The
+new Pods rows appear in Calc as they are written. LibreOffice stores the file every
+`UNO_SAVE_INTERVAL` seconds (15) while there are unsaved changes; if the person closes the
+document, the next request opens it again. While LibreOffice does not answer, requests get
+`503` and `GET /healthz` says so. `tests/test_unostore.py` covers the interleaving on an
+in-memory document, with the negative control: without the read-time snapshot, the same
+interleaving overwrites the person's edit. The [Sheeternetes Calc application](https://github.com/sncfoundation/sheeternetes/tree/master/marketplace/repos/sheeternetes/packages/apps/sheeternetes-calc)
+runs this pairing in Kubernetes, with Calc in the browser.
 
 **Node maintenance** (kubectl-style):
 
@@ -115,8 +144,9 @@ recreates the pod on the new port — every container carries a fingerprint of i
 ```
 
 - **Excel:** the `.xlsx` opens in Excel; edit workloads in the Deployments tab, the apiserver serves them.
-- **LibreOffice Calc:** openpyxl reads `.xlsx` only — in Calc do **Save As → Excel 2007-365 (.xlsx)**.
-  (Native `.ods` + Python-UNO is on the roadmap.)
+- **LibreOffice Calc:** `WORKBOOK=cluster.ods` reads and writes OpenDocument; with the file open
+  in Calc, use `WORKBOOK=uno:cluster.ods` (above), so that Calc and the apiserver do not
+  overwrite each other.
 - **Multi-node:** run `kubelet.sh` on other machines with `WEBAPP_URL=http://<apiserver-host>:8787`;
   each becomes a node and the scheduler spreads pods across them. A node that stops heartbeating
   goes `NotReady` after `NODE_TTL` (30s) and its pods are rescheduled onto survivors.
@@ -337,7 +367,7 @@ production run is the next validation. Do not run production on any of this. It 
 
 ## Roadmap
 
-- `.ods` + Python-UNO runtime; a VBA polling kubelet; a shared-file (no-server) transport.
+- A VBA polling kubelet; a shared-file (no-server) transport.
 - Scheduler: pod anti-affinity / topology spread (bin-packing, affinity, taints, cordon, drain, migrate, host ports — done).
 - SheetGate: TLS termination (a Sheetcert), weighted backends for canaries, multi-host upstreams
   once Sheetlium grows an overlay (HTTP host/path routing — done).
